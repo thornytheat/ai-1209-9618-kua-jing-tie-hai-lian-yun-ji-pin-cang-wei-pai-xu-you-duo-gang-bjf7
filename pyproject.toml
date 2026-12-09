@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "railsea-lcl-rank"
+version = "0.1.0"
+description = "Cross-border rail-sea intermodal LCL slot ranking batch reducer and cold-start prior store"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

@@ -1,0 +1,15 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18377:18377"
+    environment:
+      PYTHONPATH: /app/src
+      RAILSEA_DB_PATH: /tmp/railsea_lcl_rank.sqlite
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18377/healthz').read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 3

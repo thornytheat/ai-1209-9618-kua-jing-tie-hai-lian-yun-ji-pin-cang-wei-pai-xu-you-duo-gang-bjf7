@@ -1,0 +1,16 @@
+{
+  "service_name": "railsea_lcl_rank",
+  "host": "0.0.0.0",
+  "port": 18377,
+  "default_prior_version": "v1",
+  "global_anchor_score": 0.55,
+  "shrinkage_strength": 12.0,
+  "learning_rate": 0.15,
+  "max_grad_norm": 0.5,
+  "weight_decay": 0.02,
+  "z_outlier_threshold": 4.5,
+  "attenuation_factor": 0.25,
+  "tariff_weight": 0.55,
+  "transit_weight": 0.45,
+  "min_variance_floor": 1e-12
+}
