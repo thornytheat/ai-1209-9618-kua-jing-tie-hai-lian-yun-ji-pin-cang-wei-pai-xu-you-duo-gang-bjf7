@@ -3,6 +3,7 @@
 from .contracts import (
     BenchMetrics,
     FaultReplayReport,
+    LargeScaleReplayReport,
     ParityReport,
 )
 from .service import TeuOrderVerifier
@@ -10,6 +11,7 @@ from .service import TeuOrderVerifier
 __all__ = [
     "BenchMetrics",
     "FaultReplayReport",
+    "LargeScaleReplayReport",
     "ParityReport",
     "TeuOrderVerifier",
 ]

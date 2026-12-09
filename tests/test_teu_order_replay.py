@@ -49,6 +49,18 @@ class TestTeuOrderReplay(unittest.TestCase):
         # Peak memory stays bounded rather than growing quadratically with item count.
         self.assertLess(larger.peak_memory_kb, 4096.0)
 
+    def test_large_scale_out_of_order_replay_within_budget(self) -> None:
+        verifier = TeuOrderVerifier(tolerance=1e-12)
+        report = verifier.verify_large_scale_replay(
+            num_items=10_000, time_budget_s=6.0, mem_budget_mb=32.0
+        )
+        self.assertTrue(report.rank_order_identical)
+        self.assertLessEqual(report.max_prior_diff, 1e-12)
+        self.assertLessEqual(report.max_score_diff, 1e-12)
+        self.assertLessEqual(report.elapsed_s, 6.0)
+        self.assertLessEqual(report.peak_memory_mb, 32.0)
+        self.assertTrue(report.passed)
+
     def test_deterministic_sample_builder_reproducible(self) -> None:
         a = TeuOrderVerifier.build_sample_slots(num_items=12, seed=5)
         b = TeuOrderVerifier.build_sample_slots(num_items=12, seed=5)

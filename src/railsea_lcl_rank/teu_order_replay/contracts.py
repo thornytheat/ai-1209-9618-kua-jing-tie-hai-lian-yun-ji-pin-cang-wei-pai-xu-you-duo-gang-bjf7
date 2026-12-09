@@ -51,3 +51,20 @@ class FaultReplayReport:
     optimistic_lock_passed: bool
     all_passed: bool
     diagnostics: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class LargeScaleReplayReport:
+    """Ten-thousand-record out-of-order shard replay parity and resource budgets."""
+
+    passed: bool
+    items: int
+    shards: int
+    max_prior_diff: float
+    max_score_diff: float
+    rank_order_identical: bool
+    elapsed_s: float
+    peak_memory_mb: float
+    time_budget_s: float
+    mem_budget_mb: float
+    tolerance: float

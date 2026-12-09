@@ -166,3 +166,52 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertEqual(rc_fault, 0)
         self.assertEqual(json.loads(buf_b.getvalue())["metrics"]["items"], 90)
         self.assertTrue(json.loads(buf_f.getvalue())["report"]["all_passed"])
+
+    def test_cli_replay_command_succeeds(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["replay", "--items", "600", "--time-budget-s", "30", "--mem-budget-mb", "64"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["command"], "replay")
+        self.assertTrue(payload["report"]["passed"])
+        self.assertTrue(payload["report"]["rank_order_identical"])
+
+    def test_board_publish_get_and_idempotent_replay_via_http(self) -> None:
+        coord = RailSeaRankingCoordinator(":memory:")
+        try:
+            router = RailSeaApiRouter(coord)
+            payload = {
+                "order_id": "ORD-77",
+                "batch_id": "B1",
+                "cutoff_epoch": 200,
+                "missing_shard_count": 1,
+                "slots": [_slot_dict("P1"), _slot_dict("P2"), _slot_dict("P3")],
+            }
+            st1, b1 = router.handle("POST", "/api/v1/boards/publish", payload)
+            self.assertEqual(st1, 200)
+            self.assertFalse(b1["idempotent_replay"])
+            self.assertEqual(b1["prior_version"], "v1")
+            self.assertEqual(b1["total_ranked"], 3)
+            self.assertIn(b1["certified_count"], range(0, 4))
+            statuses = {entry["status"] for entry in b1["entries"]}
+            self.assertTrue(statuses <= {"official", "provisional"})
+
+            st_dup, b_dup = router.handle("POST", "/api/v1/boards/publish", payload)
+            self.assertEqual(st_dup, 200)
+            self.assertTrue(b_dup["idempotent_replay"])
+            self.assertEqual(b_dup["board_digest"], b1["board_digest"])
+
+            st_g, b_g = router.handle("GET", "/api/v1/boards?key=ORD-77:B1")
+            self.assertEqual(st_g, 200)
+            self.assertTrue(b_g["is_current"])
+            self.assertEqual(b_g["status"], "ACTIVE")
+
+            st_404, b_404 = router.handle("GET", "/api/v1/boards?key=ORD-none:B9")
+            self.assertEqual(st_404, 404)
+            self.assertEqual(b_404["error"], "board_not_found")
+
+            st_422, _ = router.handle("POST", "/api/v1/boards/publish", {"batch_id": "B1"})
+            self.assertEqual(st_422, 422)
+        finally:
+            coord.close()

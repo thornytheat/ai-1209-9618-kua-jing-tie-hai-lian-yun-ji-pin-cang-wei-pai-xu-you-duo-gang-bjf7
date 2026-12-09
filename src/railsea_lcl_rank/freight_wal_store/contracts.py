@@ -75,3 +75,18 @@ class RollbackReceipt:
     invalidated_journals: int
     restored_corridors: int
     message: str
+    superseded_boards: int = 0
+
+
+@dataclass(frozen=True)
+class PublishBoardReceipt:
+    """Receipt returned after publishing or idempotently replaying an official board."""
+
+    published: bool
+    idempotent_replay: bool
+    board_key: str
+    prior_version: str
+    basis_lock_rev: int
+    certified_count: int
+    status: str
+    message: str

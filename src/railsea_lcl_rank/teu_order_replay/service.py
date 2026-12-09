@@ -12,7 +12,7 @@ from typing import Sequence
 from railsea_lcl_rank.blank_teu_mask.service import BlankTeuFeatureScaler
 from railsea_lcl_rank.booking_drift_gate.contracts import DriftGatePolicy
 from railsea_lcl_rank.booking_drift_gate.service import BookingDriftGate
-from railsea_lcl_rank.coldstart_prior_step.contracts import PriorUpdateConfig
+from railsea_lcl_rank.coldstart_prior_step.contracts import CorridorPriorState, PriorUpdateConfig
 from railsea_lcl_rank.coldstart_prior_step.service import ColdStartPriorStepper
 from railsea_lcl_rank.corridor_shard_sum.contracts import MergedCorridorMetric
 from railsea_lcl_rank.corridor_shard_sum.service import CorridorShardReducer
@@ -21,7 +21,7 @@ from railsea_lcl_rank.freight_wal_store.service import FreightWalStore
 from railsea_lcl_rank.port_slot_ingest.contracts import IngestWindowPolicy, RawLclSlot
 from railsea_lcl_rank.port_slot_ingest.service import PortSlotIngestor
 
-from .contracts import BenchMetrics, FaultReplayReport, ParityReport
+from .contracts import BenchMetrics, FaultReplayReport, LargeScaleReplayReport, ParityReport
 
 
 class TeuOrderVerifier:
@@ -197,6 +197,114 @@ class TeuOrderVerifier:
             elapsed_ms=round(elapsed_ms, 3), items_per_sec=round(num_items / (elapsed_ms / 1000.0), 2),
             p95_batch_ms=round(p95_ms, 4), peak_memory_kb=round(peak_bytes / 1024.0, 2),
             memory_bytes_per_item=round(peak_bytes / max(1, num_items), 2),
+        )
+
+    def verify_large_scale_replay(
+        self,
+        num_items: int = 10_000,
+        seed: int = 2026,
+        cutoff_epoch: int = 10_000,
+        prior_version: str = "v1",
+        time_budget_s: float = 6.0,
+        mem_budget_mb: float = 32.0,
+    ) -> LargeScaleReplayReport:
+        """Replay 10k out-of-order multi-port shards and require full-batch parity.
+
+        After all shards arrive out of order, corridor priors, candidate scores,
+        and the final rank order must equal the single full-batch result within
+        tolerance, inside the wall-clock and peak-memory budgets.
+        """
+        slots = self.build_sample_slots(num_items=num_items, seed=seed)
+        shuffled = list(slots)
+        random.Random(seed + 101).shuffle(shuffled)
+
+        by_port: dict[str, list[RawLclSlot]] = {}
+        for slot in shuffled:
+            by_port.setdefault(slot.seaport_code, []).append(slot)
+        shard_batches: list[list[RawLclSlot]] = []
+        for port in sorted(by_port):
+            group = by_port[port]
+            half = max(1, len(group) // 2)
+            for part in (group[:half], group[half:]):
+                if part:
+                    shard_batches.append(part)
+        random.Random(seed + 202).shuffle(shard_batches)
+
+        def _pipeline(batches: Sequence[Sequence[RawLclSlot]], tag: str) -> dict[str, CorridorPriorState]:
+            ingestor = PortSlotIngestor(
+                IngestWindowPolicy(cutoff_epoch=cutoff_epoch, allowed_prior_version=prior_version)
+            )
+            reducer = CorridorShardReducer()
+            stepper = ColdStartPriorStepper(PriorUpdateConfig(prior_version=prior_version))
+            summaries = []
+            for idx, batch in enumerate(batches):
+                ing = ingestor.ingest_batch(batch)
+                if not ing.accepted_slots:
+                    continue
+                summaries.append(
+                    reducer.reduce_validated_slots(
+                        ing.accepted_slots, f"{tag}-{idx}", batch[0].seaport_code, prior_version, cutoff_epoch
+                    )
+                )
+            merged = reducer.merge_shards(summaries, f"{tag}-merged")
+            metrics = reducer.materialize_metrics(merged)
+            return stepper.apply_metrics(metrics, {}, cutoff_epoch).updated_states
+
+        tracemalloc.start()
+        t_start = time.perf_counter()
+
+        full_states = _pipeline([slots], "lf-full")
+        split_states = _pipeline(shard_batches, "lf-split")
+
+        ingestor = PortSlotIngestor(
+            IngestWindowPolicy(cutoff_epoch=cutoff_epoch, allowed_prior_version=prior_version)
+        )
+        scaler = BlankTeuFeatureScaler()
+        scaled = scaler.scale_slots(ingestor.ingest_batch(slots).all_slots)
+        scorer = ColdStartPriorStepper(PriorUpdateConfig(prior_version=prior_version))
+        ranked_full = scorer.score_candidate_slots(scaled.features, full_states)
+        ranked_split = scorer.score_candidate_slots(scaled.features, split_states)
+
+        elapsed_s = time.perf_counter() - t_start
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        corridor_ids = set(full_states) | set(split_states)
+        max_prior_diff = max(
+            (
+                abs(full_states[c].prior_score - split_states[c].prior_score)
+                for c in corridor_ids
+                if c in full_states and c in split_states
+            ),
+            default=0.0,
+        ) if corridor_ids else 0.0
+        if len(full_states) != len(split_states):
+            max_prior_diff = float("inf")
+        max_score_diff = max(
+            (abs(a.final_rank_score - b.final_rank_score) for a, b in zip(ranked_full, ranked_split)),
+            default=0.0,
+        )
+        order_identical = [item.slot_id for item in ranked_full] == [item.slot_id for item in ranked_split]
+        peak_mb = peak_bytes / (1024.0 * 1024.0)
+        passed = (
+            max_prior_diff <= self._tolerance
+            and max_score_diff <= self._tolerance
+            and order_identical
+            and elapsed_s <= time_budget_s
+            and peak_mb <= mem_budget_mb
+        )
+        return LargeScaleReplayReport(
+            passed=passed,
+            items=num_items,
+            shards=len(shard_batches),
+            max_prior_diff=max_prior_diff,
+            max_score_diff=max_score_diff,
+            rank_order_identical=order_identical,
+            elapsed_s=round(elapsed_s, 4),
+            peak_memory_mb=round(peak_mb, 3),
+            time_budget_s=time_budget_s,
+            mem_budget_mb=mem_budget_mb,
+            tolerance=self._tolerance,
         )
 
     def run_fault_replay(self, db_path: str = ":memory:") -> FaultReplayReport:

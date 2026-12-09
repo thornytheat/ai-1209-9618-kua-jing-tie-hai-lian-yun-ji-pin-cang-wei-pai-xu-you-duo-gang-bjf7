@@ -27,6 +27,11 @@ from railsea_lcl_rank.freight_wal_store.contracts import (
 from railsea_lcl_rank.freight_wal_store.service import FreightWalStore
 from railsea_lcl_rank.port_slot_ingest.contracts import IngestWindowPolicy, RawLclSlot
 from railsea_lcl_rank.port_slot_ingest.service import PortSlotIngestor
+from railsea_lcl_rank.rank_publish_gate.contracts import (
+    OfficialRankBoard,
+    RankPublishPolicy,
+)
+from railsea_lcl_rank.rank_publish_gate.service import RankPublishAdjudicator
 
 
 def _load_defaults(config_path: Path | None = None) -> dict[str, object]:
@@ -68,6 +73,10 @@ class RailSeaRankingCoordinator:
                 z_outlier_threshold=float(cfg.get("z_outlier_threshold", 4.5)),
                 attenuation_factor=float(cfg.get("attenuation_factor", 0.25)),
             )
+        )
+        self._rank_policy = RankPublishPolicy(
+            max_shard_teu_weight=float(cfg.get("max_shard_teu_weight", 500.0)),
+            safety_margin=float(cfg.get("rank_safety_margin", 1.0)),
         )
 
     @staticmethod
@@ -227,6 +236,7 @@ class RailSeaRankingCoordinator:
             "new_lock_rev": receipt.new_lock_rev,
             "invalidated_journals": receipt.invalidated_journals,
             "restored_corridors": receipt.restored_corridors,
+            "superseded_boards": receipt.superseded_boards,
             "purged_accumulators": purged_acc,
             "purged_gate_baselines": purged_gate,
         }
@@ -248,6 +258,101 @@ class RailSeaRankingCoordinator:
         scaled = self._scaler.scale_slots(ing.all_slots)
         priors = self._store.load_corridor_priors(active.prior_version)
         return self._stepper.score_candidate_slots(scaled.features, priors)
+
+    def publish_rank_board(
+        self,
+        slots: Iterable[RawLclSlot],
+        cutoff_epoch: int,
+        order_id: str,
+        batch_id: str,
+        missing_shard_count: int,
+    ) -> dict[str, object]:
+        """Adjudicate and idempotently publish the certified official rank board.
+
+        Ranks whose order cannot flip under any content of the still-missing
+        port reports are marked ``official`` and may be booked before cutoff;
+        the rest stay ``provisional``. The board is pinned to the exact ledger
+        basis (prior_version, lock_rev) it was computed from — a concurrent
+        commit in between raises OptimisticLockError so callers retry — and
+        retries of the same order batch replay the stored board unchanged.
+        """
+        if missing_shard_count < 0:
+            raise ValueError("missing_shard_count must be >= 0")
+        board_key = f"{order_id}:{batch_id}"
+
+        active = self._store.get_active_version()
+        basis_rev = self._store.get_lock_rev()
+        ingestor = PortSlotIngestor(
+            IngestWindowPolicy(
+                cutoff_epoch=cutoff_epoch,
+                allowed_prior_version=active.prior_version,
+            )
+        )
+        ing = ingestor.ingest_batch(slots)
+        scaled = self._scaler.scale_slots(ing.all_slots)
+        priors = self._store.load_corridor_priors(active.prior_version)
+        ranked = self._stepper.score_candidate_slots(scaled.features, priors)
+
+        adjudicator = RankPublishAdjudicator(self._stepper.config, self._rank_policy)
+        entries, certified_len = adjudicator.adjudicate(ranked, priors, missing_shard_count)
+        digest = RankPublishAdjudicator.compute_board_digest(
+            board_key, active.prior_version, basis_rev, entries
+        )
+        board = OfficialRankBoard(
+            board_key=board_key,
+            prior_version=active.prior_version,
+            basis_lock_rev=basis_rev,
+            missing_shard_count=missing_shard_count,
+            certified_count=certified_len,
+            entries=tuple(entries),
+            board_digest=digest,
+        )
+        board_json = json.dumps(asdict(board), sort_keys=True)
+        receipt = self._store.publish_official_board(
+            board_key=board_key,
+            prior_version=active.prior_version,
+            basis_lock_rev=basis_rev,
+            missing_shard_count=missing_shard_count,
+            certified_count=certified_len,
+            board_json=board_json,
+        )
+        stored = self._store.get_official_board(board_key)
+        payload = json.loads(stored["board_json"]) if stored is not None else json.loads(board_json)
+        return {
+            "board_key": board_key,
+            "published": receipt.published,
+            "idempotent_replay": receipt.idempotent_replay,
+            "prior_version": receipt.prior_version,
+            "basis_lock_rev": receipt.basis_lock_rev,
+            "missing_shard_count": missing_shard_count,
+            "certified_count": receipt.certified_count,
+            "total_ranked": len(entries),
+            "board_digest": payload.get("board_digest", digest),
+            "status": receipt.status,
+            "entries": payload.get("entries", []),
+        }
+
+    def get_rank_board(self, board_key: str) -> dict[str, object] | None:
+        """Return a persisted official board plus whether its ledger basis is current."""
+        stored = self._store.get_official_board(board_key)
+        if stored is None:
+            return None
+        active = self._store.get_active_version()
+        payload = json.loads(str(stored["board_json"]))
+        is_current = stored["status"] == "ACTIVE" and stored["prior_version"] == active.prior_version
+        return {
+            "board_key": stored["board_key"],
+            "prior_version": stored["prior_version"],
+            "basis_lock_rev": stored["basis_lock_rev"],
+            "missing_shard_count": stored["missing_shard_count"],
+            "certified_count": stored["certified_count"],
+            "status": stored["status"],
+            "is_current": is_current,
+            "active_prior_version": active.prior_version,
+            "active_lock_rev": self._store.get_lock_rev(),
+            "board_digest": payload.get("board_digest", ""),
+            "entries": payload.get("entries", []),
+        }
 
     def status_snapshot(self) -> dict[str, object]:
         """Return current WAL state, active version, and all corridor priors."""

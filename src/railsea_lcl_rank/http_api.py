@@ -7,7 +7,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from railsea_lcl_rank.freight_wal_store.contracts import (
     OptimisticLockError,
@@ -53,6 +53,8 @@ class RailSeaApiRouter:
         {"method": "POST", "path": "/api/v1/priors/rollback"},
         {"method": "POST", "path": "/api/v1/shards/retract"},
         {"method": "POST", "path": "/api/v1/rank"},
+        {"method": "POST", "path": "/api/v1/boards/publish"},
+        {"method": "GET", "path": "/api/v1/boards"},
     )
 
     def __init__(self, coordinator: RailSeaRankingCoordinator) -> None:
@@ -129,6 +131,31 @@ class RailSeaApiRouter:
                 }
             except (KeyError, TypeError, ValueError) as exc:
                 return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "rank_failed", "detail": str(exc)}
+
+        if method == "POST" and path == "/api/v1/boards/publish":
+            try:
+                slots = _parse_slots(body.get("slots", []), self._coord.active_prior_version)
+                result = self._coord.publish_rank_board(
+                    slots=slots,
+                    cutoff_epoch=int(body.get("cutoff_epoch", 10_000)),
+                    order_id=str(body["order_id"]),
+                    batch_id=str(body["batch_id"]),
+                    missing_shard_count=int(body.get("missing_shard_count", 0)),
+                )
+                return HTTPStatus.OK, result
+            except OptimisticLockError as exc:
+                return HTTPStatus.CONFLICT, {"error": "optimistic_lock_conflict", "detail": str(exc)}
+            except (VersionMismatchError, KeyError, TypeError, ValueError) as exc:
+                return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "board_publish_failed", "detail": str(exc)}
+
+        if method == "GET" and path == "/api/v1/boards":
+            key = parse_qs(urlparse(raw_path).query).get("key", [""])[0]
+            if not key:
+                return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "missing_board_key"}
+            board = self._coord.get_rank_board(key)
+            if board is None:
+                return HTTPStatus.NOT_FOUND, {"error": "board_not_found", "board_key": key}
+            return HTTPStatus.OK, board
 
         return HTTPStatus.NOT_FOUND, {"error": "not_found", "path": path, "method": method}
 

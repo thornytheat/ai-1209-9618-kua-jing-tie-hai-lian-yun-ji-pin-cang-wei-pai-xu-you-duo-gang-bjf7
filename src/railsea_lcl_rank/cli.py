@@ -72,6 +72,18 @@ def run_fault_replay() -> dict[str, object]:
     return {"command": "fault-replay", "report": asdict(report)}
 
 
+def run_large_scale_replay(items: int, seed: int, time_budget_s: float, mem_budget_mb: float) -> dict[str, object]:
+    """Verify 10k-scale out-of-order shard replay parity within resource budgets."""
+    verifier = TeuOrderVerifier()
+    report = verifier.verify_large_scale_replay(
+        num_items=items,
+        seed=seed,
+        time_budget_s=time_budget_s,
+        mem_budget_mb=mem_budget_mb,
+    )
+    return {"command": "replay", "report": asdict(report)}
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -88,6 +100,15 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--batch-size", type=int, default=32, help="Micro-batch size")
 
     sub.add_parser("fault-replay", help="Run parity, offset, causal, lock, and rollback checks")
+
+    replay_p = sub.add_parser(
+        "replay",
+        help="Verify out-of-order 10k shard replay equals full-batch scores and ranks",
+    )
+    replay_p.add_argument("--items", type=int, default=10_000, help="Number of LCL slot records")
+    replay_p.add_argument("--seed", type=int, default=2026, help="Deterministic data seed")
+    replay_p.add_argument("--time-budget-s", type=float, default=6.0, help="Wall-clock budget seconds")
+    replay_p.add_argument("--mem-budget-mb", type=float, default=32.0, help="Peak memory budget MiB")
 
     serve_p = sub.add_parser("serve", help="Start standard-library ThreadingHTTPServer API")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host address")
@@ -115,6 +136,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = run_fault_replay()
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res["report"]["all_passed"] else 1
+    if args.subcommand == "replay":
+        res = run_large_scale_replay(
+            items=args.items,
+            seed=args.seed,
+            time_budget_s=args.time_budget_s,
+            mem_budget_mb=args.mem_budget_mb,
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["report"]["passed"] else 1
     if args.subcommand == "serve":
         coord = RailSeaRankingCoordinator(db_path=args.db)
         server = create_http_server(coord, host=args.host, port=args.port)
